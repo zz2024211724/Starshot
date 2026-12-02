@@ -1,7 +1,12 @@
 cargo-features = ["profile-rustflags", "trim-paths"]
 [package]
 name = "kachina-installer"
-version = "0.1.0"
+# 单引号是故意的：CI 的 Update Meta 用 `^version = "` 这个双引号正则替换版本号，
+# 拼出来是 0.0.0-r<提交数>.<短SHA>+<时间>；短 SHA 一旦以 0 开头（如 0109271），
+# 前导零让 semver 非法，cargo metadata 直接报 invalid leading zero，构建整条挂掉。
+# 这里用单引号让替换不匹配，版本固定 0.1.0（产物版本本来就取 tauri.conf.json 的 0.1.0）。
+# 要恢复带提交信息的版本号：先把 CI 里短 SHA 加字母前缀（如 g0109271），再把这行改回双引号。
+version = '0.1.0'
 description = "Unified installer and upgrader"
 authors = ["YuehaiTeam"]
 edition = "2021"
