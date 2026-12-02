@@ -316,8 +316,11 @@ jobs:
             diff-*-win-*.patch
             launcher-*-win-*.exe
 
+  # kachina-builder：直接用本仓库 kachina 分支的源码构建 x64 / arm64 两套，供下面的安装版线使用。
+  # 构建步骤对齐该分支 .github/workflows/build.yml 的 build / build-arm64 job，分支改了构建方式这里要同步
   kachina-builder:
     strategy:
+      fail-fast: false # 两个架构各自出结果，不让一个失败取消另一个
       matrix:
         include:
           - arch: x64
@@ -329,8 +332,8 @@ jobs:
     permissions:
       contents: read
     env:
-      # 固定 nightly 日期，避免 nightly 滚动更新导致发布时突然编译失败；升级工具链只改这里
-      RUST_NIGHTLY_VERSION: nightly-2026-11-22
+      # 与分支 build.yml 一致，跟随 nightly；要固定版本时改成 nightly-YYYY-MM-DD
+      RUST_NIGHTLY_VERSION: nightly
     steps:
       - name: Checkout kachina branch
         uses: actions/checkout@v5
@@ -341,7 +344,7 @@ jobs:
 
       - name: Override rust-toolchain for CI
         run: |
-          (Get-Content src-tauri/rust-toolchain.toml) -replace 'channel = "[^"]*"', 'channel = "${{ env.RUST_NIGHTLY_VERSION }}"' | Set-Content src-tauri/rust-toolchain.toml
+          (Get-Content src-tauri/rust-toolchain.toml) -replace 'channel = "nightly"', 'channel = "${{ env.RUST_NIGHTLY_VERSION }}"' | Set-Content src-tauri/rust-toolchain.toml
 
       - name: Install Rust toolchain
         run: rustup toolchain install ${{ env.RUST_NIGHTLY_VERSION }} --profile minimal && rustup component add rust-src --toolchain ${{ env.RUST_NIGHTLY_VERSION }}
@@ -366,7 +369,7 @@ jobs:
           cache: pnpm
 
       - name: Install NPM dependencies
-        run: pnpm i --frozen-lockfile
+        run: pnpm i
 
       # builder 版本号带提交数和短 SHA，可从产物反查是 kachina 分支哪个提交构建的
       - name: Update Meta
@@ -629,8 +632,59 @@ jobs:
           name: kachina-metadata-${{ needs.resolve-version.outputs.vl }}
           path: kachina-metadata-x64.json
 
+  # arm64 原生安装器冒烟测试：在真实的 arm64 Windows 上静默安装一遍离线全量包。
+  # 开发机没有 arm64 设备，靠它兜底；失败会拦住后面的 CDN 上传和 Release。
+  # 仅构建模式也会跑，可以用来先验证这个测试本身。不想拦发布就把它从 upload-cdn / release 的 needs 里删掉
+  kachina-smoke-arm64:
+    needs: [resolve-version, kachina]
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Download kachina artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: kachina-${{ needs.resolve-version.outputs.vl }}
+          path: kachina/
+
+      - name: Silent install on arm64
+        run: |
+          $log = Join-Path $env:TEMP "KachinaInstaller.log"
+          function Fail([string]$msg) {
+            if (Test-Path $log) { Write-Host "--- KachinaInstaller.log (tail) ---"; Get-Content $log -Tail 80 }
+            Write-Error $msg
+            exit 1
+          }
+
+          # 稳定版产物叫 full，预览版叫 preview，每次只会有一个
+          $pkg = @("Starshot-full-win-arm64.exe", "Starshot-preview-win-arm64.exe") |
+            ForEach-Object { Join-Path "kachina" $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $pkg) { Fail "arm64 full package not found in artifact" }
+          $dir = Join-Path $env:RUNNER_TEMP "starshot-smoke"
+          Write-Host "install: $pkg -> $dir"
+
+          # 安装器是 GUI 子系统程序，直接 & 调用不会等它退出，必须 Start-Process
+          $p = Start-Process -FilePath (Resolve-Path $pkg).Path -ArgumentList @("-S", "-D", "`"$dir`"") -PassThru
+          $null = $p.Handle  # 先持有句柄，否则进程退出后可能读不到 ExitCode
+          if (-not $p.WaitForExit(240000)) { $p.Kill(); Fail "silent install timed out after 4 minutes" }
+          if ($p.ExitCode -ne 0) { Fail "silent install failed with exit code $($p.ExitCode)" }
+
+          if (Test-Path $dir) {
+            Get-ChildItem $dir | ForEach-Object { Write-Host ("{0,12:N0}  {1}" -f $_.Length, $_.Name) }
+          }
+          foreach ($f in @("Starshot.exe", "Starshot.Update.exe")) {
+            if (!(Test-Path (Join-Path $dir $f))) { Fail "$f missing after install" }
+          }
+
+          # 装好的更新器就是安装器外壳，必须是原生 arm64（Machine = 0xAA64）
+          $bytes = [System.IO.File]::ReadAllBytes((Join-Path $dir "Starshot.Update.exe"))
+          $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 4)
+          if ($machine -ne 0xAA64) { Fail ("updater is not arm64: PE machine 0x{0:X4}" -f $machine) }
+          Write-Host "OK: native arm64 installer installed Starshot, updater is arm64"
+
   upload-cdn:
-    needs: [resolve-version, build, portable, kachina]
+    needs: [resolve-version, build, portable, kachina, kachina-smoke-arm64]
     # 仅构建模式：不上传 CDN、不改根 manifest、不清理旧版本
     if: ${{ !inputs.build_only }}
     runs-on: ubuntu-latest
@@ -877,7 +931,7 @@ jobs:
           fi
 
   release:
-    needs: [resolve-version, portable, kachina]
+    needs: [resolve-version, portable, kachina, kachina-smoke-arm64]
     # 仅构建模式：不创建 tag、不创建 GitHub Release（构建产物仍保留为本次运行的 artifact）
     if: ${{ !inputs.build_only }}
     runs-on: windows-2025-vs2026
